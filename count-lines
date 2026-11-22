@@ -80,24 +80,24 @@ function strip_missing {
 # Main
 #
 
-if [ $# -gt 1 ]; then
-  show_warning "WARNING: Ignoring inputs ${*:2}."
+if [ $# -eq 0 ]; then
+  set -- .
 fi
 
-IN="${1:-.}"
-
-if [ -f "${IN}" ]; then
-  wc -l "${IN}"
-elif [ -d "${IN}" ]; then
-  if command -v git > /dev/null && git -C "${IN}" rev-parse 2> /dev/null; then
-    CMD="git -C ${IN@Q} ls-files -co --exclude-standard -z | strip_missing | sed -z -e 's,^,${IN}/,g' | find -files0-from - -maxdepth 0"
+for IN in "$@"; do
+  if [ -f "${IN}" ]; then
+    wc -l "${IN}"
+  elif [ -d "${IN}" ]; then
+    if command -v git > /dev/null && git -C "${IN}" rev-parse 2> /dev/null; then
+      CMD="git -C ${IN@Q} ls-files -co --exclude-standard -z | strip_missing | sed -z -e 's,^,${IN}/,g' | find -files0-from - -maxdepth 0"
+    else
+      CMD="find ${IN@Q}"
+    fi
+    CMD="${CMD} \( ${IGNOREDIRS} \) -prune , -type f -not \( ${IGNOREFILES} \)"
+    CMD="${CMD} -exec wc -l -- {} +"
+    eval "${CMD}"
   else
-    CMD="find ${IN@Q}"
+    show_error "ERROR: Unknown input ${IN@Q}."
+    exit 3
   fi
-  CMD="${CMD} \( ${IGNOREDIRS} \) -prune , -type f -not \( ${IGNOREFILES} \)"
-  CMD="${CMD} -exec wc -l -- {} +"
-  eval "${CMD}"
-else
-  show_error "ERROR: Unknown input ${1@Q}."
-  exit 3
-fi
+done
