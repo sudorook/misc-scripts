@@ -1,0 +1,727 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2026 sudorook <daemon@nullcodon.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option)
+# any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+# or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+# for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program. If not, see <https://www.gnu.org/licenses/>.
+
+#
+# Install/uninstall prebuilt binary bundles (.tgz/.tar.*, .zip).
+#
+# install extracts a bundle and merges its contents into a prefix. Existing
+# paths are refused unless --force is given. uninstall extracts the same
+# bundle, maps each bundle path onto the prefix, and removes those paths.
+# Empty directories occupied by the bundle are pruned unless --no-prune is
+# used. Paths not listed in the bundle are not removed.
+#
+
+set -euo pipefail
+
+ROOT="$(dirname "$(readlink -f "${0}")")"
+
+source "${ROOT}"/globals
+
+! check_command find getopt mktemp readlink realpath tar xargs && exit 3
+
+PROG=bundlectl
+DEST="${BUNDLECTL_DEST:-/usr/local}"
+STRIP=1
+PRUNE=1
+DRY_RUN=0
+FORCE=0
+NEED_ROOT=0
+SUDO=()
+TMPDIR_ROOT=
+FILE_LIST=
+DIR_LIST=
+
+fail() {
+  show_error "ERROR: $*"
+  exit 3
+}
+
+cleanup() {
+  if [[ -n "${TMPDIR_ROOT}" ]]; then
+    rm -rf -- "${TMPDIR_ROOT}"
+  fi
+}
+trap cleanup EXIT
+
+#
+# Functions
+#
+
+print_usage() {
+  show_header "Usage: ${PROG} install BUNDLE [OPTIONS]"
+  show_header "       ${PROG} uninstall BUNDLE [OPTIONS]"
+  show_listitem "\
+  install       extract and merge BUNDLE into the destination prefix
+  uninstall     remove the paths listed in BUNDLE from the destination prefix
+  remove        alias for uninstall
+
+  --dest DIR    destination prefix (default: ${DEST}; env: BUNDLECTL_DEST)
+  --no-strip    keep the bundle's single top-level directory
+  --no-prune    (uninstall) do not remove directories that become empty
+  --dry-run     print what would happen, change nothing
+  --force       (install) overwrite existing paths; originals are not backed
+                up and uninstall will not restore them
+  -h, --help    print (this) help message"
+}
+
+# ----------------------------------------------------------------- safety
+
+check_dest() {
+  local raw="${DEST}"
+
+  case "${raw}" in
+    '' | . | .. | /)
+      fail "refusing unsafe destination ${raw@Q}"
+      ;;
+  esac
+
+  DEST="$(realpath -m -- "${raw}")" ||
+    fail "cannot resolve destination ${raw@Q}"
+
+  case "${DEST}" in
+    '' | . | .. | / | \
+      /bin | /sbin | /usr | /lib | /lib32 | /lib64 | /libx32 | /etc | \
+      /boot | /dev | /proc | /sys | /run | /var | /tmp | /home | /root)
+      fail "refusing to use system directory ${DEST@Q} as destination"
+      ;;
+  esac
+}
+
+# -------------------------------------------------------- bundle handling
+
+detect_type() {                       # BUNDLE -> prints "tar" or "zip"
+  local file="${1}"
+  case "${file}" in
+    *.tar | *.tar.gz | *.tgz | *.tar.bz2 | *.tbz | *.tbz2 | *.tar.xz | \
+      *.txz | *.tar.zst | *.tzst)
+      printf 'tar\n'
+      return
+      ;;
+    *.zip)
+      printf 'zip\n'
+      return
+      ;;
+  esac
+  if command -v file > /dev/null 2>&1; then
+    case "$(file -b --mime-type -- "${file}")" in
+      application/zip)
+        printf 'zip\n'
+        return
+        ;;
+      application/x-tar | application/gzip | application/x-gzip | \
+        application/x-bzip2 | application/x-xz | application/zstd | \
+        application/x-zstd)
+        printf 'tar\n'
+        return
+        ;;
+    esac
+  fi
+  return 1
+}
+
+extract_to() {                        # BUNDLE DIR
+  local bundle="${1}"
+  local out="${2}"
+  local type rc
+  type="$(detect_type "${bundle}")" ||
+    fail "cannot determine type of ${bundle@Q} (rename with a .tgz/.tar.*/.zip extension, or install 'file')"
+  case "${type}" in
+    tar)
+      # Keep archive modes in the staging tree so setuid/setgid entries can be
+      # rejected before anything is copied into the destination.
+      tar --same-permissions -xf "${bundle}" -C "${out}" ||
+        fail "failed to extract ${bundle@Q}"
+      ;;
+    zip)
+      if command -v unzip > /dev/null 2>&1; then
+        # -K keeps setuid/setgid bits in staging so validation can reject them.
+        rc=0
+        unzip -qoK "${bundle}" -d "${out}" || rc=$?
+        if ((rc > 1)); then
+          fail "failed to extract ${bundle@Q} (unzip exit ${rc})"
+        fi
+      elif command -v bsdtar > /dev/null 2>&1; then
+        bsdtar -xf "${bundle}" -C "${out}" ||
+          fail "failed to extract ${bundle@Q}"
+      else
+        fail "cannot read zip bundles: install 'unzip' or 'bsdtar' (libarchive)"
+      fi
+      ;;
+  esac
+}
+
+# Bundle root = the single top-level directory of the extracted tree (stripped),
+# or the extraction dir itself if there are several top-level entries / --no-strip.
+detect_root() {                       # EXTRACT_DIR -> prints path
+  local dir="${1}"
+  local entry
+  local -a tops=()
+  for entry in "${dir}"/* "${dir}"/.[!.]* "${dir}"/..?*; do
+    if [[ -e "${entry}" || -L "${entry}" ]]; then
+      tops+=("${entry}")
+    fi
+  done
+  if ((STRIP)) && ((${#tops[@]} == 1)) &&
+    [[ -d "${tops[0]}" && ! -L "${tops[0]}" ]]; then
+    printf '%s\n' "${tops[0]}"
+  else
+    printf '%s\n' "${dir}"
+  fi
+}
+
+validate_inventory() {                 # EXTRACTED_ROOT
+  local root="${1}"
+  local rel
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    fail "bundle contains unsupported entry ${rel@Q} (only regular files, directories, and symlinks are supported)"
+  done < <(
+    cd "${root}" &&
+      find . -mindepth 1 ! -type f ! -type d ! -type l -print0
+  )
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    fail "bundle contains setuid/setgid entry ${rel@Q}"
+  done < <(
+    cd "${root}" &&
+      find . -mindepth 1 -perm /6000 -print0
+  )
+}
+
+build_file_list() {                    # EXTRACTED_ROOT
+  local root="${1}"
+  local rel
+
+  FILE_LIST="${TMPDIR_ROOT}/files"
+  : > "${FILE_LIST}"
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -n "${rel}" ]]; then
+      printf '%s\0' "${rel}" >> "${FILE_LIST}"
+    fi
+  done < <(
+    cd "${root}" &&
+      find . \( -type f -o -type l \) -print0
+  )
+}
+
+build_dir_list() {                     # EXTRACTED_ROOT
+  local root="${1}"
+  local rel
+
+  DIR_LIST="${TMPDIR_ROOT}/dirs"
+  : > "${DIR_LIST}"
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -n "${rel}" ]]; then
+      printf '%s\0' "${rel}" >> "${DIR_LIST}"
+    fi
+  done < <(
+    cd "${root}" &&
+      find . -depth -mindepth 1 -type d -print0
+  )
+}
+
+check_dest_parents() {                 # RELATIVE_LIST CHECK_SELF
+  local list="${1}"
+  local check_self="${2:-0}"
+  local rel target parent
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -z "${rel}" ]]; then
+      continue
+    fi
+
+    target="${DEST}/${rel}"
+    if ((check_self)) && [[ -L "${target}" ]]; then
+      fail "refusing to use destination symlink ${target@Q} where the bundle has a directory"
+    fi
+
+    parent="${target%/*}"
+    while [[ "${parent}" != "${DEST}" && "${parent}" == "${DEST}"/* ]]; do
+      if [[ -L "${parent}" ]]; then
+        fail "refusing to operate through destination symlink ${parent@Q}"
+      fi
+      parent="${parent%/*}"
+    done
+  done < "${list}"
+}
+
+# ----------------------------------------------------------- escalation
+
+run_priv() {                          # CMD... (sudo-prefixed only if decided)
+  if ((${#SUDO[@]} > 0)); then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+path_needs_root() {                    # DIR -> rc0 if root needed
+  if ((EUID == 0)); then
+    return 1
+  fi
+
+  local dir="${1}"
+  while [[ ! -d "${dir}" && "${dir}" != / ]]; do
+    dir="$(dirname -- "${dir}")"
+  done
+  if [[ -w "${dir}" && -x "${dir}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+install_needs_root() {                 # FILE_LIST DIR_LIST -> rc0 if root needed
+  local rel target
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -n "${rel}" ]]; then
+      target="${DEST}/${rel}"
+      if path_needs_root "${target%/*}"; then
+        return 0
+      fi
+    fi
+  done < "${1}"
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -n "${rel}" ]]; then
+      target="${DEST}/${rel}"
+      if path_needs_root "${target}"; then
+        return 0
+      fi
+    fi
+  done < "${2}"
+
+  return 1
+}
+
+removal_needs_root() {                 # TARGETSFILE PRUNEFILE -> rc0 if root needed
+  if ((EUID == 0)); then
+    return 1
+  fi
+
+  local target
+  while IFS= read -r -d '' target; do
+    if [[ -n "${target}" ]] && path_needs_root "${target%/*}"; then
+      return 0
+    fi
+  done < "${1}"
+
+  if ((PRUNE)); then
+    while IFS= read -r -d '' target; do
+      if [[ -n "${target}" ]] && path_needs_root "${target%/*}"; then
+        return 0
+      fi
+    done < "${2}"
+  fi
+
+  return 1
+}
+
+resolve_escalation() {
+  if ((!NEED_ROOT)); then
+    return 0
+  fi
+  if ((EUID == 0)); then
+    NEED_ROOT=0
+    return 0
+  fi
+  if ((DRY_RUN)); then
+    show_info "Note: this would require root privileges (sudo)."
+    return 0
+  fi
+  if ! command -v sudo > /dev/null 2>&1; then
+    fail "elevated privileges are required for ${DEST@Q} but sudo is not available"
+  fi
+  sudo -v || fail "sudo authentication failed"
+  SUDO=(sudo)
+  show_info "Elevated privileges required — using sudo."
+}
+
+# -------------------------------------------------------------- commands
+
+parse_install_args() {
+  local parsed
+  if ! parsed=$(getopt -o h --long dest:,no-strip,dry-run,force,help \
+    -n "${PROG} install" -- "$@"); then
+    exit 3
+  fi
+  eval set -- "${parsed}"
+
+  while (($# > 0)); do
+    case "${1}" in
+      --dest)
+        if [[ -z "${2:-}" ]]; then
+          fail "--dest needs a non-empty argument"
+        fi
+        DEST="${2}"
+        shift 2
+        ;;
+      --no-strip)
+        STRIP=0
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --force)
+        FORCE=1
+        shift
+        ;;
+      -h | --help)
+        print_usage
+        exit
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        fail "unknown option: ${1} (see: ${PROG} help)"
+        ;;
+    esac
+  done
+
+  if (($# != 1)); then
+    show_error "ERROR: install requires exactly one BUNDLE argument."
+    print_usage
+    exit 3
+  fi
+  BUNDLE="${1}"
+}
+
+parse_uninstall_args() {
+  local parsed
+  if ! parsed=$(getopt -o h --long dest:,no-strip,no-prune,dry-run,help \
+    -n "${PROG} uninstall" -- "$@"); then
+    exit 3
+  fi
+  eval set -- "${parsed}"
+
+  while (($# > 0)); do
+    case "${1}" in
+      --dest)
+        if [[ -z "${2:-}" ]]; then
+          fail "--dest needs a non-empty argument"
+        fi
+        DEST="${2}"
+        shift 2
+        ;;
+      --no-strip)
+        STRIP=0
+        shift
+        ;;
+      --no-prune)
+        PRUNE=0
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      -h | --help)
+        print_usage
+        exit
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        fail "unknown option: ${1} (see: ${PROG} help)"
+        ;;
+    esac
+  done
+
+  if (($# != 1)); then
+    show_error "ERROR: uninstall requires exactly one BUNDLE argument."
+    print_usage
+    exit 3
+  fi
+  BUNDLE="${1}"
+}
+
+cmd_install() {
+  parse_install_args "$@"
+
+  if [[ ! -f "${BUNDLE}" ]]; then
+    fail "no such bundle: ${BUNDLE}"
+  fi
+  check_dest
+
+  TMPDIR_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/${PROG}.XXXXXX")"
+  local extract_dir="${TMPDIR_ROOT}/x"
+  local conflicts="${TMPDIR_ROOT}/conflicts"
+  mkdir "${extract_dir}"
+
+  # Extract as the invoking user first (never straight into DEST). This keeps
+  # archive-stored ownership out of system dirs and lets us inspect the
+  # wrapper directory before touching the destination.
+  extract_to "${BUNDLE}" "${extract_dir}"
+  local root
+  root="$(detect_root "${extract_dir}")"
+
+  if [[ "${root}" == "${extract_dir}" ]]; then
+    show_info "Bundle root: archive root"
+  else
+    show_info "Bundle root: ${root##*/} (wrapper stripped; use --no-strip to keep it)"
+  fi
+
+  validate_inventory "${root}"
+  build_file_list "${root}"
+  build_dir_list "${root}"
+
+  local nfiles=0
+  local ndirs=0
+  local nover=0
+  local rel
+  local target
+  : > "${conflicts}"
+
+  check_dest_parents "${FILE_LIST}" 0
+  check_dest_parents "${DIR_LIST}" 1
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -z "${rel}" ]]; then
+      continue
+    fi
+    nfiles=$((nfiles + 1))
+    target="${DEST}/${rel}"
+    if [[ -d "${target}" && ! -L "${target}" ]]; then
+      fail "type conflict: ${target@Q} is a directory where the bundle has a file"
+    fi
+    if [[ -e "${target}" || -L "${target}" ]]; then
+      nover=$((nover + 1))
+      if ((!FORCE)); then
+        printf '%s\0' "${target}" >> "${conflicts}"
+      fi
+    fi
+  done < "${FILE_LIST}"
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -z "${rel}" ]]; then
+      continue
+    fi
+    ndirs=$((ndirs + 1))
+    target="${DEST}/${rel}"
+    if [[ -e "${target}" || -L "${target}" ]]; then
+      if [[ ! -d "${target}" || -L "${target}" ]]; then
+        fail "type conflict: ${target@Q} is not a directory where the bundle has one"
+      fi
+    fi
+  done < "${DIR_LIST}"
+
+  if [[ -s "${conflicts}" ]]; then
+    show_error "ERROR: destination ${DEST@Q} already contains ${nover} bundle target(s); refusing to overwrite without --force."
+    while IFS= read -r -d '' target; do
+      show_listitem "  ${target@Q}"
+    done < "${conflicts}"
+    exit 3
+  fi
+
+  if ((FORCE)) && ((nover > 0)); then
+    show_warning "WARNING: --force will overwrite ${nover} existing path(s); originals are not backed up and uninstall will not restore them."
+  fi
+
+  if install_needs_root "${FILE_LIST}" "${DIR_LIST}"; then
+    NEED_ROOT=1
+  fi
+  resolve_escalation
+
+  if ((DRY_RUN)); then
+    local suffix=
+    if ((NEED_ROOT)); then
+      suffix=" [as root via sudo]"
+    fi
+    show_info "Dry run: would install ${nfiles} file(s), ${ndirs} dir(s) into ${DEST@Q}${suffix}."
+    while IFS= read -r -d '' rel; do
+      rel="${rel#./}"
+      if [[ -n "${rel}" ]]; then
+        printf '  would copy %q\n' "${DEST}/${rel}"
+      fi
+    done < "${FILE_LIST}"
+    return 0
+  fi
+
+  if ! run_priv mkdir -p -- "${DEST}"; then
+    fail "cannot create ${DEST@Q}"
+  fi
+  if ! run_priv cp -a --no-preserve=ownership --remove-destination -- \
+    "${root}"/. "${DEST}"/; then
+    fail "copy into ${DEST@Q} failed (permissions? try: sudo ${PROG} install ...)"
+  fi
+
+  show_success "Installed ${nfiles} file(s), ${ndirs} dir(s) into ${DEST@Q} (${nover} existing file(s) overwritten)."
+}
+
+cmd_uninstall() {
+  parse_uninstall_args "$@"
+
+  if [[ ! -f "${BUNDLE}" ]]; then
+    fail "no such bundle: ${BUNDLE}"
+  fi
+  check_dest
+
+  TMPDIR_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/${PROG}.XXXXXX")"
+  local extract_dir="${TMPDIR_ROOT}/x"
+  local targets="${TMPDIR_ROOT}/targets"
+  local prune="${TMPDIR_ROOT}/prune"
+  mkdir "${extract_dir}"
+
+  extract_to "${BUNDLE}" "${extract_dir}"
+  local root
+  root="$(detect_root "${extract_dir}")"
+
+  if [[ "${root}" == "${extract_dir}" ]]; then
+    show_info "Bundle root: archive root"
+  else
+    show_info "Bundle root: ${root##*/} (stripping this wrapper; pass --no-strip if install used it)"
+  fi
+
+  validate_inventory "${root}"
+  build_file_list "${root}"
+  build_dir_list "${root}"
+
+  check_dest_parents "${FILE_LIST}" 0
+  check_dest_parents "${DIR_LIST}" 0
+
+  # Map bundle paths onto DEST; collect paths that actually exist for removal.
+  : > "${targets}"
+  : > "${prune}"
+  local rel
+  local target
+  local removed=0
+  local absent=0
+  local skipped=0
+  local pruned=0
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -z "${rel}" ]]; then
+      continue
+    fi
+    target="${DEST}/${rel}"
+    if [[ -d "${target}" && ! -L "${target}" ]]; then
+      show_warning "WARNING: skipping ${target@Q} (a directory exists where the bundle has a file)"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if [[ -e "${target}" || -L "${target}" ]]; then
+      printf '%s\0' "${target}" >> "${targets}"
+      removed=$((removed + 1))
+      if ((DRY_RUN)); then
+        printf 'would remove %q\n' "${target}"
+      fi
+    else
+      absent=$((absent + 1))
+    fi
+  done < "${FILE_LIST}"
+
+  # Directories the bundle occupied that still exist (deepest first).
+  if ((PRUNE)); then
+    while IFS= read -r -d '' rel; do
+      rel="${rel#./}"
+      if [[ -z "${rel}" ]]; then
+        continue
+      fi
+      target="${DEST}/${rel}"
+      if [[ -d "${target}" && ! -L "${target}" ]]; then
+        printf '%s\0' "${target}" >> "${prune}"
+      fi
+    done < "${DIR_LIST}"
+  fi
+
+  if [[ -s "${targets}" || -s "${prune}" ]]; then
+    if removal_needs_root "${targets}" "${prune}"; then
+      NEED_ROOT=1
+    fi
+    resolve_escalation
+  fi
+
+  if ((!DRY_RUN)) && [[ -s "${targets}" ]]; then
+    if ! run_priv xargs -0 -r rm -f -- < "${targets}"; then
+      fail "removal failed (permissions? try: sudo ${PROG} uninstall ...)"
+    fi
+  fi
+
+  # Prune deepest-first; rmdir succeeds only on empty dirs, so any directory
+  # still containing files from other bundles/installs is left alone.
+  if ((PRUNE)) && ((!DRY_RUN)); then
+    while IFS= read -r -d '' target; do
+      if [[ -n "${target}" && -d "${target}" && ! -L "${target}" ]]; then
+        if run_priv rmdir -- "${target}" 2> /dev/null; then
+          show_info "Removed empty directory ${target@Q}."
+          pruned=$((pruned + 1))
+        fi
+      fi
+    done < "${prune}"
+  elif ((PRUNE)) && ((DRY_RUN)); then
+    while IFS= read -r -d '' target; do
+      if [[ -n "${target}" && -d "${target}" && ! -L "${target}" ]]; then
+        printf 'would remove empty directory %q (if empty)\n' "${target}"
+      fi
+    done < "${prune}"
+  fi
+
+  if ((DRY_RUN)); then
+    show_info "Dry run: ${removed} file(s) would be removed, ${absent} already absent, ${skipped} skipped."
+  else
+    show_success "Uninstalled: ${removed} file(s) removed, ${pruned} empty dir(s) removed, ${absent} already absent, ${skipped} skipped."
+  fi
+}
+
+# ------------------------------------------------------------------ main
+
+main() {
+  local command="${1:-}"
+  if [[ -z "${command}" ]]; then
+    show_error "ERROR: no command specified."
+    print_usage
+    exit 3
+  fi
+  shift
+
+  case "${command}" in
+    install)
+      cmd_install "$@"
+      ;;
+    uninstall | remove)
+      cmd_uninstall "$@"
+      ;;
+    help | -h | --help)
+      print_usage
+      ;;
+    *)
+      show_error "ERROR: unknown command ${command@Q}."
+      print_usage
+      exit 3
+      ;;
+  esac
+}
+
+main "$@"
